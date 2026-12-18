@@ -17,7 +17,7 @@ DASHBOARD_VERSION=
 
 ########
 
-# version: 2025.09.17
+# version: 2026.12.18
 
 warning() { echo -e "\033[31m\033[01m$*\033[0m"; }  # 红色
 error() { echo -e "\033[31m\033[01m$*\033[0m" && exit 1; } # 红色
@@ -61,13 +61,14 @@ cmd_systemctl() {
 [ "$1" = 'f' ] && WAY=Manualed && FORCE_UPDATE=true
 
 # 检查更新面板主程序 DASHBOARD 及 cloudflared
+# 定时任务触发时 cwd 是 /，统一切到工作目录并用绝对路径，避免 ./dashboard / ./cloudflared 取不到版本而天天误判"有新版本"
+cd "$WORK_DIR"
 if [[ -n "$DASHBOARD_VERSION" ]]; then
   # 已固定版本：不自动更新。格式漏了 v 前缀时给告警（原来此分支写在 elif 里成了死代码，永远查不出来）
   [[ "$DASHBOARD_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || warning "\n DASHBOARD_VERSION=$DASHBOARD_VERSION 格式应为 v0.00.00，已跳过自动更新。 \n"
   DASHBOARD_UPDATE=false
 else
-  cd $WORK_DIR
-  DASHBOARD_NOW=$(./dashboard -v)
+  DASHBOARD_NOW=$("$WORK_DIR/dashboard" -v)
   # 归一化：dashboard -v 输出 2.3.12（不带 v），而 GitHub tag 是 v2.3.12，两边统一带 v 再比较
   DASHBOARD_NOW=${DASHBOARD_NOW#v}
   # DASHBOARD_LATEST=$(wget -qO- https://api.github.com/repos/nezhahq/nezha/releases/latest | awk -F '"' '/tag_name/{print $4; exit}')
@@ -82,10 +83,15 @@ else
 fi
 
 if [ "${ENABLE_ARGO}" = "true" ]; then
-  CLOUDFLARED_NOW=$(./cloudflared -v | awk '{for (i=0; i<NF; i++) if ($i=="version") {print $(i+1)}}')
+  CLOUDFLARED_NOW=$("$WORK_DIR/cloudflared" -v 2>/dev/null | awk '{for (i=0; i<NF; i++) if ($i=="version") {print $(i+1)}}')
   # CLOUDFLARED_LATEST=$(wget -qO- https://api.github.com/repos/cloudflare/cloudflared/releases/latest | awk -F '"' '/tag_name/{print $4}')
-  CLOUDFLARED_LATEST=$(curl -sSL https://api.github.com/repos/cloudflare/cloudflared/releases/latest | awk -F '"' '/tag_name/{print $4}')
-  [[ "$CLOUDFLARED_LATEST" =~ ^20[0-9]{2}\.[0-9]{1,2}\.[0-9]+$ && "$CLOUDFLARED_NOW" != "$CLOUDFLARED_LATEST" ]] && CLOUDFLARED_UPDATE=true
+  CLOUDFLARED_LATEST=$(curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 15 https://api.github.com/repos/cloudflare/cloudflared/releases/latest 2>/dev/null | awk -F '"' '/tag_name/{print $4; exit}')
+  if [ -z "$CLOUDFLARED_NOW" ]; then
+    # 取不到当前版本时不自动升级：否则会天天判定"有新版本"，每天 4:00 白白重启一次 argo（手动 f 仍可强制）
+    warning "\n Failed to detect current cloudflared version, skip its auto update (use 'f' to force). \n"
+  elif [[ "$CLOUDFLARED_LATEST" =~ ^20[0-9]{2}\.[0-9]{1,2}\.[0-9]+$ && "$CLOUDFLARED_NOW" != "$CLOUDFLARED_LATEST" ]]; then
+    CLOUDFLARED_UPDATE=true
+  fi
 fi
 
 # 检测是否有设置备份数据
@@ -148,19 +154,44 @@ if [[ "${DASHBOARD_UPDATE}${CLOUDFLARED_UPDATE}${IS_BACKUP}${FORCE_UPDATE}" =~ t
     # -f 确保 HTTP 错误时不写入文件，避免 404 页面覆盖正常二进制
     rm -f /tmp/cloudflared
     curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 15 ${GH_PROXY}https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$ARCH -o /tmp/cloudflared
-    if [ -s /tmp/cloudflared ]; then
+    chmod +x /tmp/cloudflared 2>/dev/null
+    # 自检：拿到 HTML 错误页/半截包/架构不对时直接放弃，别把能用的旧二进制覆盖掉
+    if [ -s /tmp/cloudflared ] && /tmp/cloudflared --version >/dev/null 2>&1; then
       info "\n Restart Argo \n"
       if [ "$IS_DOCKER" = 1 ]; then
-        supervisorctl stop argo >/dev/null 2>&1
-        mv -f /tmp/cloudflared $WORK_DIR/
-        supervisorctl start argo >/dev/null 2>&1
+        mv -f /tmp/cloudflared $WORK_DIR/cloudflared
+        # curl 下载的文件没有执行位，mv 覆盖后必须补回，否则 supervisor 起不来（execve: Permission denied）
+        chmod +x $WORK_DIR/cloudflared
+        # 用 restart 而不是 stop + start：supervisor 在服务端按 stop→start 顺序执行，
+        # 不会出现"刚被 SIGKILL 就 start，被判 still stopping"后静默失败（曾导致 argo 停到第二天）
+        supervisorctl restart argo 2>&1 | sed 's/^/  /'
+        # 轮询确认真的进入 RUNNING；60 秒还没起来就再重启一次，仍失败则明确告警
+        ARGO_OK=false
+        for i in $(seq 1 30); do
+          [ "$(supervisorctl status argo 2>/dev/null | awk '{print $2}')" = "RUNNING" ] && ARGO_OK=true && break
+          sleep 2
+        done
+        if [ "$ARGO_OK" != true ]; then
+          warning "\n Argo is not RUNNING after cloudflared update, retry restarting it. \n"
+          supervisorctl restart argo 2>&1 | sed 's/^/  /'
+          for i in $(seq 1 15); do
+            [ "$(supervisorctl status argo 2>/dev/null | awk '{print $2}')" = "RUNNING" ] && ARGO_OK=true && break
+            sleep 2
+          done
+        fi
+        if [ "$ARGO_OK" = true ]; then
+          info "\n Argo is RUNNING. \n"
+        else
+          warning "\n Argo failed to start after cloudflared update, the tunnel is DOWN. Check: supervisorctl status argo \n"
+        fi
       else
         cmd_systemctl disable >/dev/null 2>&1
-        mv -f /tmp/cloudflared $WORK_DIR/
+        mv -f /tmp/cloudflared $WORK_DIR/cloudflared
+        chmod +x $WORK_DIR/cloudflared
         cmd_systemctl enable >/dev/null 2>&1
       fi
     else
-      warning "\n Failed to renew cloudflared, keep current version $CLOUDFLARED_NOW. \n"
+      warning "\n Failed to renew cloudflared (download or self-check failed), keep current version $CLOUDFLARED_NOW. \n"
     fi
   fi
 
