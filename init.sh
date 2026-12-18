@@ -398,6 +398,9 @@ EOF
   [ -z "$NO_AUTO_RENEW" ] && [ -s $WORK_DIR/renew.sh ] && ! grep -q "$WORK_DIR/renew.sh" /etc/crontab && echo "30 3 * * * root bash $WORK_DIR/renew.sh" >> /etc/crontab
   [ -s $WORK_DIR/backup.sh ] && ! grep -q "$WORK_DIR/backup.sh" /etc/crontab && echo "0 4 * * * root bash $WORK_DIR/backup.sh a" >> /etc/crontab
   [ -s $WORK_DIR/restore.sh ] && ! grep -q "$WORK_DIR/restore.sh" /etc/crontab && echo "* * * * * root bash $WORK_DIR/restore.sh a" >> /etc/crontab
+  # argo 隧道看门狗：supervisor 的 autorestart 只对"进程自己退出"生效，被脚本 stop 后启动失败会一直停着，
+  # 每 5 分钟兜底拉起一次，避免隧道断了要等人工发现再重启容器
+  [ "${ENABLE_ARGO}" = "true" ] && ! grep -q "argo_watchdog" /etc/crontab && echo "*/5 * * * * root supervisorctl status argo 2>/dev/null | grep -q RUNNING || supervisorctl restart argo >/dev/null 2>&1 # argo_watchdog" >> /etc/crontab
   # 脚本必须完整生成（含 ######## 之后的正文），否则定时更新/备份形同虚设，这里显式告警
   [ -s $WORK_DIR/backup.sh ] && grep -q "^########" $WORK_DIR/backup.sh || hint " 警告: $WORK_DIR/backup.sh 未完整生成，定时更新/备份不会生效（检查 raw.githubusercontent.com 是否可访问或设置 GH_PROXY）"
 
@@ -442,6 +445,11 @@ EOF
 command=$ARGO_RUN
 autostart=true
 autorestart=true
+startretries=10
+; cloudflared 收到 SIGTERM 后要排空连接，默认 stopwaitsecs=10 会被 SIGKILL；给足时间让它优雅退出
+stopwaitsecs=30
+stopasgroup=true
+killasgroup=true
 stderr_logfile=/dev/null
 stdout_logfile=/dev/null
 EOF
